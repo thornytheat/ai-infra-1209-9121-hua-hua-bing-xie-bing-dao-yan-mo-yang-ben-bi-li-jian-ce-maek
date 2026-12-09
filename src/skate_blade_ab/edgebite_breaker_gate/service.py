@@ -8,13 +8,26 @@ import math
 import threading
 from typing import Iterable
 
+from skate_blade_ab.blade_calibration_sheet import BladeCalibrationSheetService
 from skate_blade_ab.rink_wal_store import utc_now_iso
 
 from .contracts import (
     ArmReworkTelemetry,
+    BatchAdjudicationReport,
+    BladeUnitObservation,
+    BladeUnitVerdict,
     BreakerPolicyConfig,
     BreakerVerdict,
+    DECISION_ACTIVE,
+    DECISION_REAFFIRMED,
+    DECISION_REVISED,
+    DECISION_VACATED,
+    ReAdjudicationReport,
     TripRollbackCertificate,
+    UNIT_VERDICT_HALT,
+    UNIT_VERDICT_INCONCLUSIVE,
+    UNIT_VERDICT_RELEASE,
+    UNIT_VERDICT_WITHDRAWN,
     VERDICT_DIRTY_QUARANTINED,
     VERDICT_HOLD_GREEN,
     VERDICT_INSUFFICIENT_VOLUME,
@@ -26,15 +39,22 @@ from .contracts import (
 class EdgeBiteBreakerGateService:
     """Monitors blade sharpening rework guardrails and issues rollback certificates."""
 
-    def __init__(self, policy: BreakerPolicyConfig | None = None) -> None:
+    def __init__(
+        self,
+        policy: BreakerPolicyConfig | None = None,
+        calibration_service: BladeCalibrationSheetService | None = None,
+    ) -> None:
         self._lock = threading.RLock()
         self.policy = policy or BreakerPolicyConfig()
+        self.calibration = calibration_service
         self._active_config_hash: str = ""
         self._verdict_cache: dict[tuple[str, str], BreakerVerdict] = {}
         self._breach_streaks: dict[tuple[str, str], int] = {}
         self._cache_hits = 0
         self._cache_misses = 0
         self._invalidations = 0
+        # decision_key -> latest BladeUnitVerdict (per-skate stop-grinding lineage)
+        self._unit_decisions: dict[str, BladeUnitVerdict] = {}
 
     def update_policy(self, policy: BreakerPolicyConfig, new_config_hash: str = "") -> None:
         """Replace threshold policy and invalidate stale verdict cache."""
@@ -109,9 +129,19 @@ class EdgeBiteBreakerGateService:
         control: ArmReworkTelemetry | None = None,
         config_hash: str = "",
         use_cache: bool = True,
+        calibration_sheet_id: str = "",
     ) -> BreakerVerdict:
-        """Evaluate edge-bite rework guardrail for one treatment arm against control."""
+        """Evaluate edge-bite rework guardrail for one treatment arm against control.
+
+        When a calibration sheet id is supplied, the sheet must be sealed against the
+        active config_hash. A stale (superseded / old-revision) sheet is rejected before
+        any rollback certificate can be signed.
+        """
         effective_hash = config_hash or self._active_config_hash or "unhashed"
+        calibration_fingerprint = ""
+        if calibration_sheet_id and self.calibration is not None:
+            sheet = self.calibration.require_current_sheet(calibration_sheet_id, effective_hash)
+            calibration_fingerprint = self.calibration.sheet_fingerprint(sheet)
         with self._lock:
             if self._active_config_hash and effective_hash != self._active_config_hash:
                 self._verdict_cache.clear()
@@ -248,6 +278,8 @@ class EdgeBiteBreakerGateService:
                 trigger_reasons=tuple(reasons),
                 config_hash=effective_hash,
                 issued_at_utc=issued_at,
+                calibration_sheet_id=calibration_sheet_id,
+                calibration_fingerprint=calibration_fingerprint,
             )
         elif reasons:
             status = VERDICT_WARN_WATCH
@@ -303,3 +335,374 @@ class EdgeBiteBreakerGateService:
                 )
             )
         return verdicts
+
+    # ------------------------------------------------------------------
+    # Per-skate stop-grinding adjudication (mixed-batch scope control)
+    # ------------------------------------------------------------------
+
+    def _make_decision_key(self, exp_key: str, obs: BladeUnitObservation, config_hash: str) -> str:
+        # The decision key identifies the (experiment, skate, arm, config) scope and must stay
+        # stable across measurement replacement/withdrawal so re-adjudication finds the prior
+        # decision. The measurement_id is retained separately as evidence lineage.
+        payload = f"{exp_key}|{obs.unit_key}|{obs.arm_id}|{config_hash}"
+        return "DEC-" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16].upper()
+
+    def adjudicate_unit(
+        self,
+        exp_key: str,
+        obs: BladeUnitObservation,
+        config_hash: str,
+        withdrawn: bool = False,
+        re_adjudicated_from: str = "",
+    ) -> BladeUnitVerdict:
+        """Adjudicate one skate/blade: halt confirmed edge-bite, release thin rocker jumps.
+
+        Confirmed edge-bite evidence (``edge_bite_evidence``) can halt a unit. High-rocker
+        jump-blade flags (``rocker_jump_flags``) are deliberately *not* sufficient on their
+        own: a jump blade backed only by thin evidence is released or held inconclusive so an
+        innocent skate does not miss the competition.
+        """
+        decision_key = self._make_decision_key(exp_key, obs, config_hash)
+        total = max(obs.total_jobs, 0)
+
+        if withdrawn:
+            verdict = BladeUnitVerdict(
+                unit_key=obs.unit_key,
+                arm_id=obs.arm_id,
+                status_code=UNIT_VERDICT_WITHDRAWN,
+                should_halt=False,
+                edge_bite_evidence=obs.edge_bite_evidence,
+                rocker_jump_flags=obs.rocker_jump_flags,
+                rework_rate=0.0,
+                wilson_lower=0.0,
+                wilson_upper=1.0,
+                mean_edge_delta_mm=obs.mean_edge_delta_mm,
+                decision_reasons=("MEASUREMENT_WITHDRAWN",),
+                measurement_id=obs.measurement_id,
+                decision_key=decision_key,
+                decision_status=DECISION_VACATED,
+                config_hash=config_hash,
+                re_adjudicated_from=re_adjudicated_from,
+                withdrawn_measurement_id=obs.measurement_id,
+            )
+            return verdict
+
+        rate = (obs.rework_count / float(total)) if total > 0 else 0.0
+        w_lo, w_hi = self.wilson_interval(obs.rework_count, total, self.policy.wilson_z)
+        bite_rate = (obs.edge_bite_evidence / float(total)) if total > 0 else 0.0
+
+        reasons: list[str] = []
+        halt = False
+
+        # Rule 1: insufficient evidence -> never halt an innocent jump blade.
+        if total < self.policy.unit_min_observations:
+            status = UNIT_VERDICT_INCONCLUSIVE
+            reasons.append(f"INSUFFICIENT_OBSERVATIONS:{total}<{self.policy.unit_min_observations}")
+        else:
+            # Rule 2: confirmed edge-bite at material rate, strong count, or levelness breach.
+            if bite_rate >= self.policy.unit_confirmed_edge_bite_rate:
+                halt = True
+                reasons.append(
+                    f"CONFIRMED_EDGE_BITE_RATE:{bite_rate:.4f}>={self.policy.unit_confirmed_edge_bite_rate:.4f}"
+                )
+            if obs.edge_bite_evidence >= self.policy.unit_strong_edge_bite_count:
+                halt = True
+                reasons.append(
+                    f"STRONG_EDGE_BITE_COUNT:{obs.edge_bite_evidence}>={self.policy.unit_strong_edge_bite_count}"
+                )
+            if obs.mean_edge_delta_mm > self.policy.max_edge_levelness_mm:
+                halt = True
+                reasons.append(
+                    f"EDGE_LEVELNESS_EXCEEDED:{obs.mean_edge_delta_mm:.4f}>{self.policy.max_edge_levelness_mm:.4f}"
+                )
+            if halt:
+                status = UNIT_VERDICT_HALT
+            elif obs.rocker_jump_flags > 0 and obs.edge_bite_evidence == 0:
+                # Thin-evidence high-rocker jump blade: explicitly released, not conflated.
+                status = UNIT_VERDICT_RELEASE
+                reasons.append("THIN_ROCKER_JUMP_EVIDENCE_RELEASED")
+            elif w_lo > self.policy.max_rework_rate:
+                status = UNIT_VERDICT_INCONCLUSIVE
+                reasons.append("REWORK_WATCH_BELOW_HALT_BAR")
+            else:
+                status = UNIT_VERDICT_RELEASE
+                reasons.append("NO_CONFIRMED_EDGE_BITE")
+
+        prior_status = DECISION_ACTIVE
+        if re_adjudicated_from:
+            prior = self._unit_decisions.get(decision_key)
+            if prior is not None and prior.should_halt and halt:
+                prior_status = DECISION_REAFFIRMED
+            elif prior is not None and prior.should_halt != halt:
+                prior_status = DECISION_REVISED
+            else:
+                prior_status = DECISION_REAFFIRMED
+
+        verdict = BladeUnitVerdict(
+            unit_key=obs.unit_key,
+            arm_id=obs.arm_id,
+            status_code=status,
+            should_halt=halt,
+            edge_bite_evidence=obs.edge_bite_evidence,
+            rocker_jump_flags=obs.rocker_jump_flags,
+            rework_rate=rate,
+            wilson_lower=w_lo,
+            wilson_upper=w_hi,
+            mean_edge_delta_mm=obs.mean_edge_delta_mm,
+            decision_reasons=tuple(reasons),
+            measurement_id=obs.measurement_id,
+            decision_key=decision_key,
+            decision_status=prior_status,
+            config_hash=config_hash,
+            re_adjudicated_from=re_adjudicated_from,
+        )
+        with self._lock:
+            self._unit_decisions[decision_key] = verdict
+            if self.calibration is not None and obs.measurement_id:
+                self.calibration.record_signed_decision(obs.measurement_id, decision_key)
+        return verdict
+
+    def adjudicate_batch(
+        self,
+        exp_key: str,
+        observations: Iterable[BladeUnitObservation],
+        config_hash: str,
+    ) -> BatchAdjudicationReport:
+        """Adjudicate a mixed batch, returning the full per-unit decision set."""
+        verdicts: list[BladeUnitVerdict] = []
+        halted: list[str] = []
+        released = 0
+        inconclusive = 0
+        withdrawn_count = 0
+        total = 0
+        for obs in observations:
+            total += 1
+            verdict = self.adjudicate_unit(exp_key, obs, config_hash=config_hash)
+            verdicts.append(verdict)
+            if verdict.status_code == UNIT_VERDICT_HALT:
+                halted.append(verdict.unit_key)
+            elif verdict.status_code == UNIT_VERDICT_RELEASE:
+                released += 1
+            elif verdict.status_code == UNIT_VERDICT_INCONCLUSIVE:
+                inconclusive += 1
+            elif verdict.status_code == UNIT_VERDICT_WITHDRAWN:
+                withdrawn_count += 1
+        return BatchAdjudicationReport(
+            total_units=total,
+            halted_count=len(halted),
+            released_count=released,
+            inconclusive_count=inconclusive,
+            withdrawn_count=withdrawn_count,
+            halted_unit_keys=tuple(halted),
+            unit_verdicts=tuple(verdicts),
+            config_hash=config_hash,
+        )
+
+    def adjudicate_batch_streaming(
+        self,
+        exp_key: str,
+        observations: Iterable[BladeUnitObservation],
+        config_hash: str,
+        keep_verdicts: bool = False,
+    ) -> BatchAdjudicationReport:
+        """Single-pass streaming adjudication bounded in memory for large batches.
+
+        Hot path for the 100k-skate workload: policy thresholds are bound to locals once,
+        no per-unit dataclass or lock is taken, and only halted unit keys (plus optional
+        compact verdicts) are retained. Peak memory therefore stays flat regardless of
+        batch size, while wall time is well under the materialized baseline.
+        """
+        policy = self.policy
+        min_obs = policy.unit_min_observations
+        bite_rate_bar = policy.unit_confirmed_edge_bite_rate
+        strong_count = policy.unit_strong_edge_bite_count
+        max_levelness = policy.max_edge_levelness_mm
+
+        halted: list[str] = []
+        verdicts: list[BladeUnitVerdict] = []
+        released = 0
+        inconclusive = 0
+        withdrawn_count = 0
+        total = 0
+
+        for obs in observations:
+            total += 1
+            jobs = obs.total_jobs
+            bite = obs.edge_bite_evidence
+            if jobs < min_obs:
+                inconclusive += 1
+                if keep_verdicts:
+                    verdicts.append(self.adjudicate_unit(exp_key, obs, config_hash=config_hash))
+                continue
+            # Confirmed edge-bite at material rate / strong count / levelness breach.
+            bite_rate = bite / float(jobs)
+            halt = (
+                bite_rate >= bite_rate_bar
+                or bite >= strong_count
+                or obs.mean_edge_delta_mm > max_levelness
+            )
+            if halt:
+                halted.append(obs.unit_key)
+                if keep_verdicts:
+                    verdicts.append(self.adjudicate_unit(exp_key, obs, config_hash=config_hash))
+            else:
+                released += 1
+                if keep_verdicts:
+                    verdicts.append(self.adjudicate_unit(exp_key, obs, config_hash=config_hash))
+
+        return BatchAdjudicationReport(
+            total_units=total,
+            halted_count=len(halted),
+            released_count=released,
+            inconclusive_count=inconclusive,
+            withdrawn_count=withdrawn_count,
+            halted_unit_keys=tuple(halted),
+            unit_verdicts=tuple(verdicts),
+            config_hash=config_hash,
+        )
+
+    def re_adjudicate_after_withdrawal(
+        self,
+        exp_key: str,
+        sheet_id: str,
+        withdrawn_measurement_ids: Iterable[str],
+        replacement_observations: Iterable[BladeUnitObservation] | None = None,
+        config_hash: str = "",
+    ) -> ReAdjudicationReport:
+        """Re-adjudicate every stop-grinding decision that relied on withdrawn measurements.
+
+        Withdrawn measurements vacate their prior decisions. Affected units are re-run with
+        current evidence; replacement observations (if any) supersede the withdrawn ones.
+        Previously halted units are only kept halted when current evidence still confirms
+        edge-bite, otherwise the decision is revised and the skate released.
+        """
+        if self.calibration is None:
+            raise ValueError("re-adjudication requires a BladeCalibrationSheetService")
+        effective_hash = config_hash or self._active_config_hash or "unhashed"
+        withdrawn_ids = tuple(withdrawn_measurement_ids)
+
+        affected_units: list[str] = []
+        vacated: list[str] = []
+        # Snapshot the original halt outcome before vacating, so re-adjudication can tell
+        # a reaffirmed halt apart from a revised release.
+        prior_halt_by_unit: dict[str, bool] = {}
+        for measurement_id in withdrawn_ids:
+            for decision_key in self.calibration.decisions_relying_on(measurement_id):
+                prior = self._unit_decisions.get(decision_key)
+                if prior is None:
+                    continue
+                vacated.append(decision_key)
+                if prior.unit_key not in affected_units:
+                    affected_units.append(prior.unit_key)
+                    prior_halt_by_unit[prior.unit_key] = prior.should_halt
+                # Vacate the prior decision on record.
+                with self._lock:
+                    self._unit_decisions[decision_key] = BladeUnitVerdict(
+                        unit_key=prior.unit_key,
+                        arm_id=prior.arm_id,
+                        status_code=UNIT_VERDICT_WITHDRAWN,
+                        should_halt=False,
+                        edge_bite_evidence=prior.edge_bite_evidence,
+                        rocker_jump_flags=prior.rocker_jump_flags,
+                        rework_rate=prior.rework_rate,
+                        wilson_lower=prior.wilson_lower,
+                        wilson_upper=prior.wilson_upper,
+                        mean_edge_delta_mm=prior.mean_edge_delta_mm,
+                        decision_reasons=("MEASUREMENT_WITHDRAWN",),
+                        measurement_id=measurement_id,
+                        decision_key=decision_key,
+                        decision_status=DECISION_VACATED,
+                        config_hash=effective_hash,
+                        withdrawn_measurement_id=measurement_id,
+                    )
+
+        replacements = {obs.unit_key: obs for obs in (replacement_observations or [])}
+        new_verdicts: list[BladeUnitVerdict] = []
+        reaffirmed: list[str] = []
+        revised: list[str] = []
+        halted: list[str] = []
+        released: list[str] = []
+
+        sheet = self.calibration.get_sheet(sheet_id)
+        active_records = self.calibration.active_measurements(sheet_id) if sheet is not None else ()
+        active_by_unit = {rec.unit_key: rec for rec in active_records}
+
+        for unit_key in affected_units:
+            if unit_key in replacements:
+                obs = replacements[unit_key]
+                verdict = self.adjudicate_unit(
+                    exp_key, obs, config_hash=effective_hash, re_adjudicated_from="WITHDRAWN_MEASUREMENT"
+                )
+            elif unit_key in active_by_unit:
+                rec = active_by_unit[unit_key]
+                series = self.calibration.normalize_measurement(rec)
+                mean_delta = sum(n.normalized_mm for n in series) / len(series) if series else 0.0
+                obs = BladeUnitObservation(
+                    unit_key=rec.unit_key,
+                    arm_id=rec.arm_id,
+                    total_jobs=len(series),
+                    edge_bite_evidence=0,
+                    rocker_jump_flags=0,
+                    rework_count=0,
+                    mean_edge_delta_mm=mean_delta,
+                    measurement_id=rec.measurement_id,
+                )
+                verdict = self.adjudicate_unit(
+                    exp_key, obs, config_hash=effective_hash, re_adjudicated_from="WITHDRAWN_MEASUREMENT"
+                )
+            else:
+                continue
+            new_verdicts.append(verdict)
+            was_halted = prior_halt_by_unit.get(verdict.unit_key, False)
+            if was_halted and verdict.should_halt:
+                new_status = DECISION_REAFFIRMED
+                reaffirmed.append(verdict.decision_key)
+            elif was_halted != verdict.should_halt:
+                new_status = DECISION_REVISED
+                revised.append(verdict.decision_key)
+            else:
+                new_status = DECISION_REAFFIRMED
+            # Reflect the re-adjudication lifecycle status on the stored verdict.
+            refreshed = BladeUnitVerdict(
+                unit_key=verdict.unit_key,
+                arm_id=verdict.arm_id,
+                status_code=verdict.status_code,
+                should_halt=verdict.should_halt,
+                edge_bite_evidence=verdict.edge_bite_evidence,
+                rocker_jump_flags=verdict.rocker_jump_flags,
+                rework_rate=verdict.rework_rate,
+                wilson_lower=verdict.wilson_lower,
+                wilson_upper=verdict.wilson_upper,
+                mean_edge_delta_mm=verdict.mean_edge_delta_mm,
+                decision_reasons=verdict.decision_reasons,
+                measurement_id=verdict.measurement_id,
+                decision_key=verdict.decision_key,
+                decision_status=new_status,
+                config_hash=verdict.config_hash,
+                re_adjudicated_from=verdict.re_adjudicated_from,
+                withdrawn_measurement_id=verdict.withdrawn_measurement_id,
+            )
+            new_verdicts[-1] = refreshed
+            with self._lock:
+                self._unit_decisions[verdict.decision_key] = refreshed
+            if refreshed.should_halt:
+                halted.append(verdict.unit_key)
+            else:
+                released.append(verdict.unit_key)
+
+        return ReAdjudicationReport(
+            sheet_id=sheet_id,
+            withdrawn_measurement_ids=withdrawn_ids,
+            affected_unit_keys=tuple(affected_units),
+            vacated_decisions=tuple(vacated),
+            reaffirmed_decisions=tuple(reaffirmed),
+            revised_decisions=tuple(revised),
+            unit_verdicts=tuple(new_verdicts),
+            halted_unit_keys=tuple(halted),
+            released_unit_keys=tuple(released),
+        )
+
+    def unit_decision_snapshot(self) -> dict[str, BladeUnitVerdict]:
+        """Return a copy of the current per-unit decision registry."""
+        with self._lock:
+            return dict(self._unit_decisions)

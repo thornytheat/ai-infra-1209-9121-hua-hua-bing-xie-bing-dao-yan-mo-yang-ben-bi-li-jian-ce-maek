@@ -9,6 +9,7 @@ import sys
 from typing import Any, Sequence
 
 from skate_blade_ab.pipeline import SkateBladeAbEngine
+from skate_blade_ab.blade_calibration_sheet import StaleCalibrationConflictError
 from skate_blade_ab.skate_exp_registry import StaleVersionConflictError
 
 
@@ -43,6 +44,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_breaker = sub.add_parser("breaker", help="Evaluate rework guardrail telemetry and auto-trip if breached")
     p_breaker.add_argument("--input", required=True, help="Path to breaker telemetry JSON")
     p_breaker.add_argument("--no-rollback", action="store_true", help="Evaluate without modifying registry")
+
+    p_calib = sub.add_parser("calibrate", help="Seal a pre-game calibration sheet (unit/zero-point bound)")
+    p_calib.add_argument("--input", required=True, help="Path to calibration sheet JSON")
+
+    p_cal_breaker = sub.add_parser(
+        "calibrated-breaker",
+        help="Evaluate the breaker through a sealed calibration sheet with stale-version guard",
+    )
+    p_cal_breaker.add_argument("--input", required=True, help="Path to calibrated breaker request JSON")
+    p_cal_breaker.add_argument("--no-rollback", action="store_true", help="Evaluate without modifying registry")
+
+    p_batch = sub.add_parser("adjudicate", help="Per-skate stop-grinding adjudication for a mixed batch")
+    p_batch.add_argument("--input", required=True, help="Path to mixed-batch unit observations JSON")
+    p_batch.add_argument("--streaming", action="store_true", help="Use bounded-memory streaming path")
+
+    p_withdraw = sub.add_parser(
+        "withdraw", help="Withdraw out-of-tolerance measurements and re-adjudicate stop-grind decisions"
+    )
+    p_withdraw.add_argument("--input", required=True, help="Path to withdrawal request JSON")
+
+    p_bench = sub.add_parser("bench", help="Run the 100k-skate stop-grinding performance benchmark")
+    p_bench.add_argument("--size", type=int, default=100_000)
+    p_bench.add_argument("--runs", type=int, default=3)
+    p_bench.add_argument("--output", default=None, help="Optional JSON report output path")
 
     p_uplift = sub.add_parser("uplift", help="Run LogSumExp parity, CUPED uplift, OOD, and arm ranking eval")
     p_uplift.add_argument("--input", required=True, help="Path to eval JSON payload")
@@ -101,6 +126,49 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             )
             return 0
+        if args.command == "calibrate":
+            payload = _load_json_file(args.input)
+            _print_json(engine.seal_calibration_sheet(payload))
+            return 0
+        if args.command == "calibrated-breaker":
+            payload = _load_json_file(args.input)
+            _print_json(
+                engine.evaluate_breaker_with_calibration(
+                    exp_key=str(payload["exp_key"]),
+                    sheet_id=str(payload["sheet_id"]),
+                    arm_observations=payload["arm_observations"],
+                    expected_version=payload.get("expected_version"),
+                    auto_rollback=not args.no_rollback,
+                )
+            )
+            return 0
+        if args.command == "adjudicate":
+            payload = _load_json_file(args.input)
+            _print_json(
+                engine.adjudicate_mixed_batch(
+                    exp_key=str(payload["exp_key"]),
+                    unit_observations=payload["unit_observations"],
+                    streaming=bool(args.streaming),
+                )
+            )
+            return 0
+        if args.command == "withdraw":
+            payload = _load_json_file(args.input)
+            _print_json(
+                engine.withdraw_measurement_and_readjudicate(
+                    exp_key=str(payload["exp_key"]),
+                    sheet_id=str(payload["sheet_id"]),
+                    measurement_ids=list(payload["measurement_ids"]),
+                    reason=str(payload.get("reason", "out-of-tolerance")),
+                    replacement_observations=payload.get("replacement_observations"),
+                )
+            )
+            return 0
+        if args.command == "bench":
+            from skate_blade_ab.benchmark import run_benchmark
+            report = run_benchmark(size=args.size, runs=args.runs, output=args.output)
+            _print_json(report)
+            return 0 if report["meets_all_targets"] else 2
         if args.command == "uplift":
             payload = _load_json_file(args.input)
             _print_json(engine.evaluate_uplift_and_guard(payload))
@@ -145,6 +213,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "exp_key": exc.exp_key,
                 "expected_version": exc.expected_version,
                 "actual_version": exc.actual_version,
+            }
+        )
+        return 2
+    except StaleCalibrationConflictError as exc:
+        _print_json(
+            {
+                "error": "STALE_CALIBRATION_CONFLICT",
+                "sheet_id": exc.sheet_id,
+                "sheet_config_hash": exc.sheet_config_hash,
+                "active_config_hash": exc.active_config_hash,
             }
         )
         return 2

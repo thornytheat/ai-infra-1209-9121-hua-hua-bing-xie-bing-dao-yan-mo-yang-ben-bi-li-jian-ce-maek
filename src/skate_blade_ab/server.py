@@ -11,6 +11,7 @@ import os
 from typing import Any, Sequence
 
 from skate_blade_ab.pipeline import SkateBladeAbEngine
+from skate_blade_ab.blade_calibration_sheet import StaleCalibrationConflictError
 from skate_blade_ab.skate_exp_registry import StaleVersionConflictError
 
 
@@ -23,6 +24,10 @@ ROUTE_MANIFEST = [
     {"method": "POST", "path": "/api/assign", "description": "Route requests and resolve mutex/orthogonal layers"},
     {"method": "POST", "path": "/api/srm/probe", "description": "Run Chi-square SRM and Welford edge-levelness probe"},
     {"method": "POST", "path": "/api/breaker/evaluate", "description": "Evaluate edge-bite rework guardrail and auto-trip"},
+    {"method": "POST", "path": "/api/calibration/seal", "description": "Seal a pre-game calibration sheet bound to config_hash"},
+    {"method": "POST", "path": "/api/breaker/calibrated-evaluate", "description": "Evaluate breaker through a sealed calibration sheet with stale guard"},
+    {"method": "POST", "path": "/api/breaker/adjudicate", "description": "Per-skate stop-grinding adjudication for mixed batches"},
+    {"method": "POST", "path": "/api/breaker/withdraw", "description": "Withdraw measurements and re-adjudicate stop-grind decisions"},
     {"method": "POST", "path": "/api/eval/uplift", "description": "Run LogSumExp, CUPED uplift, OOD, and arm eval"},
     {"method": "GET", "path": "/api/ledger/verify", "description": "Verify SHA-256 hash-chain ledger integrity"},
     {"method": "POST", "path": "/api/ledger/export", "description": "Atomically export ledger JSON snapshot"},
@@ -133,6 +138,38 @@ class SkateBladeAbRequestHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return
+            if path == "/api/calibration/seal":
+                res = engine.seal_calibration_sheet(body)
+                self._send_json(HTTPStatus.OK, res)
+                return
+            if path == "/api/breaker/calibrated-evaluate":
+                res = engine.evaluate_breaker_with_calibration(
+                    exp_key=str(body["exp_key"]),
+                    sheet_id=str(body["sheet_id"]),
+                    arm_observations=body.get("arm_observations", []),
+                    expected_version=body.get("expected_version"),
+                    auto_rollback=bool(body.get("auto_rollback", False)),
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+            if path == "/api/breaker/adjudicate":
+                res = engine.adjudicate_mixed_batch(
+                    exp_key=str(body["exp_key"]),
+                    unit_observations=body.get("unit_observations", []),
+                    streaming=bool(body.get("streaming", False)),
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+            if path == "/api/breaker/withdraw":
+                res = engine.withdraw_measurement_and_readjudicate(
+                    exp_key=str(body["exp_key"]),
+                    sheet_id=str(body["sheet_id"]),
+                    measurement_ids=list(body.get("measurement_ids", [])),
+                    reason=str(body.get("reason", "out-of-tolerance")),
+                    replacement_observations=body.get("replacement_observations"),
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
             if path == "/api/eval/uplift":
                 res = engine.evaluate_uplift_and_guard(body)
                 self._send_json(HTTPStatus.OK, res)
@@ -151,6 +188,16 @@ class SkateBladeAbRequestHandler(BaseHTTPRequestHandler):
                     "exp_key": exc.exp_key,
                     "expected_version": exc.expected_version,
                     "actual_version": exc.actual_version,
+                },
+            )
+        except StaleCalibrationConflictError as exc:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {
+                    "error": "STALE_CALIBRATION_CONFLICT",
+                    "sheet_id": exc.sheet_id,
+                    "sheet_config_hash": exc.sheet_config_hash,
+                    "active_config_hash": exc.active_config_hash,
                 },
             )
         except (KeyError, ValueError, json.JSONDecodeError) as exc:

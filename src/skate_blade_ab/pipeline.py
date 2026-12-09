@@ -14,9 +14,11 @@ from skate_blade_ab.blade_ab_ledger import (
     LEDGER_ENTRY_BREAKER_TRIP,
     LEDGER_ENTRY_EXP_PUBLISH,
 )
+from skate_blade_ab.blade_calibration_sheet import BladeCalibrationSheetService
 from skate_blade_ab.blade_uplift_eval import BladeUpliftEvalService, CupedObservation
 from skate_blade_ab.edgebite_breaker_gate import (
     ArmReworkTelemetry,
+    BladeUnitObservation,
     BreakerPolicyConfig,
     EdgeBiteBreakerGateService,
 )
@@ -95,7 +97,11 @@ class SkateBladeAbEngine:
         )
 
         breaker_cfg = BreakerPolicyConfig.from_dict(self.policy_cfg.get("breaker", {}))
-        self.breaker_gate = EdgeBiteBreakerGateService(policy=breaker_cfg)
+        self.calibration_sheets = BladeCalibrationSheetService()
+        self.breaker_gate = EdgeBiteBreakerGateService(
+            policy=breaker_cfg,
+            calibration_service=self.calibration_sheets,
+        )
 
         eval_cfg = self.policy_cfg.get("eval", {})
         self.uplift_eval = BladeUpliftEvalService(
@@ -341,6 +347,232 @@ class SkateBladeAbEngine:
             "verdicts": [asdict(v) for v in verdicts],
             "edge_reports": edge_reports,
             "rollback_result": rollback_result,
+        }
+
+    def seal_calibration_sheet(self, sheet_payload: dict[str, Any]) -> dict[str, Any]:
+        """Seal a pre-game calibration sheet bound to the active global config_hash."""
+        global_hash = self.registry.current_global_config_hash()
+        sheet = self.calibration_sheets.seal_sheet(
+            sheet_id=str(sheet_payload["sheet_id"]),
+            exp_key=str(sheet_payload["exp_key"]),
+            config_hash=str(sheet_payload.get("config_hash") or global_hash),
+            measurements=sheet_payload.get("measurements", []),
+            source_unit=str(sheet_payload.get("source_unit", "mm")),
+            gauge_zero_offset=float(sheet_payload.get("gauge_zero_offset", 0.0)),
+        )
+        return {
+            "sheet_id": sheet.sheet_id,
+            "exp_key": sheet.exp_key,
+            "config_hash": sheet.config_hash,
+            "status": sheet.status,
+            "fingerprint": self.calibration_sheets.sheet_fingerprint(sheet),
+            "measurement_count": len(sheet.measurements),
+        }
+
+    def evaluate_breaker_with_calibration(
+        self,
+        exp_key: str,
+        sheet_id: str,
+        arm_observations: list[dict[str, Any]],
+        expected_version: int | None = None,
+        auto_rollback: bool = False,
+    ) -> dict[str, Any]:
+        """Evaluate the breaker reading telemetry through a sealed calibration sheet.
+
+        All readings are normalized to offset-free millimetres via the sheet before the
+        guardrail math, guaranteeing unit/zero-point invariant verdicts. A stale sheet
+        (bound to an old config_hash after a concurrent republish) is rejected and can
+        never sign a rollback.
+        """
+        global_hash = self.registry.current_global_config_hash()
+        sheet = self.calibration_sheets.require_current_sheet(sheet_id, global_hash)
+        exp_rec = self.registry.get_experiment(exp_key)
+        control_arm = exp_rec.control_arm if exp_rec is not None else "ctrl_standard_roh"
+
+        telemetry_items: list[ArmReworkTelemetry] = []
+        normalized_by_arm: dict[str, list[float]] = {}
+        for obs in arm_observations:
+            arm_id = str(obs["arm_id"])
+            readings = [float(x) for x in obs.get("edge_levelness_readings_mm", [])]
+            unit = str(obs.get("unit", sheet.source_unit))
+            offset = float(obs.get("gauge_zero_offset", sheet.gauge_zero_offset))
+            normalized = [
+                self.calibration_sheets.normalize_reading(raw, unit, offset) for raw in readings
+            ]
+            normalized_by_arm[arm_id] = normalized
+            mean_delta = sum(normalized) / len(normalized) if normalized else float(
+                obs.get("mean_edge_delta_mm", 0.0)
+            )
+            telemetry_items.append(
+                ArmReworkTelemetry(
+                    arm_id=arm_id,
+                    total_jobs=int(obs["total_jobs"]),
+                    rework_count=int(obs["rework_count"]),
+                    mean_edge_delta_mm=mean_delta,
+                    is_control=(arm_id == control_arm),
+                )
+            )
+
+        verdicts = []
+        control = next((t for t in telemetry_items if t.arm_id == control_arm), None)
+        for treatment in telemetry_items:
+            if control is not None and treatment.arm_id == control.arm_id:
+                continue
+            # Every trip is signed through the stale-calibration guard, so only a current
+            # sheet can ever produce a rollback certificate.
+            verdicts.append(
+                self.breaker_gate.evaluate_arm(
+                    exp_key=exp_key,
+                    treatment=treatment,
+                    control=control,
+                    config_hash=global_hash,
+                    use_cache=False,
+                    calibration_sheet_id=sheet_id,
+                )
+            )
+
+        tripped = [v for v in verdicts if v.should_trip]
+        rollback_result = None
+        if tripped and auto_rollback and exp_rec is not None and expected_version is not None:
+            mutation = self.registry.trip_and_rollback(exp_key, expected_version=expected_version)
+            rollback_result = {
+                "exp_key": mutation.experiment.exp_key,
+                "new_version": mutation.experiment.version,
+                "new_status": mutation.experiment.status,
+                "global_config_hash": mutation.global_config_hash,
+            }
+            for v in tripped:
+                if v.certificate is not None:
+                    self.ledger.append_entry(
+                        entry_type=LEDGER_ENTRY_BREAKER_TRIP,
+                        config_hash=mutation.global_config_hash,
+                        payload=asdict(v.certificate),
+                    )
+
+        return {
+            "exp_key": exp_key,
+            "sheet_id": sheet_id,
+            "calibration_fingerprint": self.calibration_sheets.sheet_fingerprint(sheet),
+            "config_hash": global_hash,
+            "control_arm": control_arm,
+            "normalized_edge_series_mm": normalized_by_arm,
+            "tripped_count": len(tripped),
+            "verdicts": [asdict(v) for v in verdicts],
+            "rollback_result": rollback_result,
+        }
+
+    def adjudicate_mixed_batch(
+        self,
+        exp_key: str,
+        unit_observations: list[dict[str, Any]],
+        streaming: bool = False,
+    ) -> dict[str, Any]:
+        """Adjudicate a mixed batch of confirmed edge-bite and thin-evidence rocker jumps."""
+        global_hash = self.registry.current_global_config_hash()
+        observations = [
+            BladeUnitObservation(
+                unit_key=str(item["unit_key"]),
+                arm_id=str(item["arm_id"]),
+                total_jobs=int(item["total_jobs"]),
+                edge_bite_evidence=int(item.get("edge_bite_evidence", 0)),
+                rocker_jump_flags=int(item.get("rocker_jump_flags", 0)),
+                rework_count=int(item.get("rework_count", 0)),
+                mean_edge_delta_mm=float(item.get("mean_edge_delta_mm", 0.0)),
+                measurement_id=str(item.get("measurement_id", "")),
+            )
+            for item in unit_observations
+        ]
+        if streaming:
+            report = self.breaker_gate.adjudicate_batch_streaming(
+                exp_key, iter(observations), config_hash=global_hash
+            )
+        else:
+            report = self.breaker_gate.adjudicate_batch(exp_key, observations, config_hash=global_hash)
+        return {
+            "exp_key": exp_key,
+            "config_hash": global_hash,
+            "total_units": report.total_units,
+            "halted_count": report.halted_count,
+            "released_count": report.released_count,
+            "inconclusive_count": report.inconclusive_count,
+            "withdrawn_count": report.withdrawn_count,
+            "halted_unit_keys": list(report.halted_unit_keys),
+            "unit_verdicts": [asdict(v) for v in report.unit_verdicts],
+        }
+
+    def withdraw_measurement_and_readjudicate(
+        self,
+        exp_key: str,
+        sheet_id: str,
+        measurement_ids: list[str],
+        reason: str,
+        replacement_observations: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Withdraw out-of-tolerance measurements and re-adjudicate affected stop-grind decisions."""
+        global_hash = self.registry.current_global_config_hash()
+        withdrawn_records = []
+        for measurement_id in measurement_ids:
+            rec = self.calibration_sheets.withdraw_measurement(sheet_id, measurement_id, reason)
+            withdrawn_records.append(asdict(rec))
+            self.ledger.append_entry(
+                entry_type=LEDGER_ENTRY_BREAKER_TRIP,
+                config_hash=global_hash,
+                payload={
+                    "event": "MEASUREMENT_WITHDRAWN",
+                    "sheet_id": sheet_id,
+                    "measurement_id": measurement_id,
+                    "reason": reason,
+                },
+            )
+
+        replacements = None
+        if replacement_observations:
+            replacements = [
+                BladeUnitObservation(
+                    unit_key=str(item["unit_key"]),
+                    arm_id=str(item["arm_id"]),
+                    total_jobs=int(item["total_jobs"]),
+                    edge_bite_evidence=int(item.get("edge_bite_evidence", 0)),
+                    rocker_jump_flags=int(item.get("rocker_jump_flags", 0)),
+                    rework_count=int(item.get("rework_count", 0)),
+                    mean_edge_delta_mm=float(item.get("mean_edge_delta_mm", 0.0)),
+                    measurement_id=str(item.get("measurement_id", "")),
+                )
+                for item in replacement_observations
+            ]
+
+        report = self.breaker_gate.re_adjudicate_after_withdrawal(
+            exp_key=exp_key,
+            sheet_id=sheet_id,
+            withdrawn_measurement_ids=measurement_ids,
+            replacement_observations=replacements,
+            config_hash=global_hash,
+        )
+        for verdict in report.unit_verdicts:
+            self.ledger.append_entry(
+                entry_type=LEDGER_ENTRY_BREAKER_TRIP,
+                config_hash=global_hash,
+                payload={
+                    "event": "STOP_GRIND_READJUDICATED",
+                    "unit_key": verdict.unit_key,
+                    "decision_key": verdict.decision_key,
+                    "decision_status": verdict.decision_status,
+                    "should_halt": verdict.should_halt,
+                    "status_code": verdict.status_code,
+                },
+            )
+        return {
+            "exp_key": exp_key,
+            "sheet_id": sheet_id,
+            "config_hash": global_hash,
+            "withdrawn_measurements": withdrawn_records,
+            "affected_unit_keys": list(report.affected_unit_keys),
+            "vacated_decisions": list(report.vacated_decisions),
+            "reaffirmed_decisions": list(report.reaffirmed_decisions),
+            "revised_decisions": list(report.revised_decisions),
+            "halted_unit_keys": list(report.halted_unit_keys),
+            "released_unit_keys": list(report.released_unit_keys),
+            "unit_verdicts": [asdict(v) for v in report.unit_verdicts],
         }
 
     def evaluate_uplift_and_guard(self, eval_payload: dict[str, Any]) -> dict[str, Any]:

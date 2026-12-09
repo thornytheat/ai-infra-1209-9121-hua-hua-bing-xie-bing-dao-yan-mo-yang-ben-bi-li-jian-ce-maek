@@ -16,6 +16,8 @@
 | `skate_exp_registry` | SQLite WAL 乐观锁实验发布/回滚与 `config_hash` 广播 | `CLI registry` / `POST /api/experiments/publish` | `src/skate_blade_ab/skate_exp_registry/service.py` | `tests/test_skate_exp_registry.py` |
 | `blade_ab_ledger` | SHA-256 哈希链分流与熔断台账及原子 JSON 导出 | `CLI ledger` / `GET /api/ledger/verify` | `src/skate_blade_ab/blade_ab_ledger/service.py` | `tests/test_blade_ab_ledger.py` |
 | `rink_guard_eval` | Helmholtz 自由能 OOD 拒判与空桶/零正样本安全评测 | `CLI uplift` / `POST /api/eval/uplift` | `src/skate_blade_ab/rink_guard_eval/service.py` | `tests/test_rink_guard_eval.py` |
+| `blade_calibration_sheet` | 赛前校准单密封、英寸/零点归一化、量测血缘与撤回、陈旧校准守卫 | `CLI calibrate` / `POST /api/calibration/seal` | `src/skate_blade_ab/blade_calibration_sheet/service.py` | `tests/test_blade_calibration_sheet.py` |
+| 每鞋停磨裁定（熔断扩展） | 混批 per-unit 停磨范围、撤回重裁、十万双流式评估 | `CLI adjudicate`/`withdraw`/`bench` / `POST /api/breaker/adjudicate` | `src/skate_blade_ab/edgebite_breaker_gate/service.py` | `tests/test_unit_stop_grind.py`、`tests/test_calibration_e2e.py`、`tests/test_stop_grind_perf.py` |
 
 ## 3. 关键边界条件与防错设计
 | 边界场景 | 潜在风险 | 本项目设计策略 | 代码实现 | 验证测试 |
@@ -28,6 +30,11 @@
 | 极端 Logits 与 OOD 冰刀请求 | `exp(x)` 溢出产生 `NaN` 或对异常冰刀给高置信误判 | 平移 LogSumExp 对齐高精度 `Decimal` 基线，并用 Helmholtz 自由能阈值拒识 OOD | `src/skate_blade_ab/blade_uplift_eval/service.py` | `tests/test_blade_uplift_eval.py::TestBladeUpliftEval::test_extreme_logits_decimal_parity` |
 | 空分流桶或全负样本评测 | 计算 Precision/Recall/F1/NDCG 时发生 `0/0` 异常 | 显式区分空桶、零正样本与全负样本状态码，安全返回 0 并累计跳过计数 | `src/skate_blade_ab/rink_guard_eval/service.py` | `tests/test_rink_guard_eval.py::TestRinkGuardEval::test_empty_arm_and_zero_positives_safe` |
 | 持久化路径不可写 | 服务启动或落盘阶段直接崩溃 | WAL 存储初始化失败时降级到内存存储并保留降级原因标记 | `src/skate_blade_ab/rink_wal_store.py` | `tests/test_end_to_end.py::TestEndToEnd::test_unwritable_db_path_graceful_fallback` |
+| 刃槽量测以英寸上报或带仪表零点偏移 | 单位/零点差异使同批冰刀停磨结论抖动 | 熔断评估前经校准单统一归一化为无偏移毫米，保证单位/零点不变性 | `src/skate_blade_ab/blade_calibration_sheet/service.py` | `tests/test_blade_calibration_sheet.py::TestBladeCalibrationSheet::test_mm_and_inch_normalize_to_identical_mm_series`、`tests/test_calibration_e2e.py::test_unit_and_zero_point_invariance_same_verdict` |
+| 并发换版后旧校准仍尝试签发回切 | 过期校准单静默签发错误回滚 | 校准单绑定 `config_hash`，回切前强制 `require_current_sheet`，不匹配抛 `STALE_CALIBRATION_CONFLICT`（HTTP 409） | `src/skate_blade_ab/edgebite_breaker_gate/service.py` | `tests/test_unit_stop_grind.py::TestStaleCalibrationGuard::test_stale_calibration_cannot_sign_rollback` |
+| 失准量测撤回后旧停磨决定残留 | 已停磨鞋无法恢复、无辜跳刀错过比赛 | 按决定血缘置空旧裁定并用当前证据重新裁定，维持/改判状态留痕入哈希链 | `src/skate_blade_ab/edgebite_breaker_gate/service.py` | `tests/test_calibration_e2e.py::test_withdrawal_re_adjudicates_issued_halt_and_releases_innocent` |
+| 混批确证啃冰与证据稀薄高弧跳刀并存 | 一刀切停磨误伤或全量放行漏拦 | per-unit 分级：仅确证啃冰停磨，零确证的高弧跳刀显式放行，样本不足给观察态 | `src/skate_blade_ab/edgebite_breaker_gate/service.py` | `tests/test_unit_stop_grind.py::TestPerUnitAdjudication::test_mixed_batch_scopes_halts_to_risky_skates_only` |
+| 十万双批量评估耗时与内存失控 | 全量物化导致延迟与峰值内存随批量膨胀 | 单趟流式内联判定、仅保留停磨键；基准强制耗时比 ≤0.8、内存比 ≤1.5 | `src/skate_blade_ab/benchmark.py`、`scripts/bench_stop_grind.py` | `tests/test_stop_grind_perf.py` |
 
 ## 4. 核心一致性与工程不变式
 - **版本单调与配置传播一致性**：每次实验发布、熔断或回滚都会使 `version` 严格递增 1 并生成新的 `config_hash`，随后同步写入失效事件表并清理下游缓存，杜绝跨版本配置混用。

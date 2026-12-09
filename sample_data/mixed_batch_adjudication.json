@@ -1,0 +1,45 @@
+{
+  "exp_key": "exp_roh_ice_temp_v3",
+  "unit_observations": [
+    {
+      "unit_key": "skate-confirmed-bite",
+      "arm_id": "trt_adaptive_roh",
+      "total_jobs": 12,
+      "edge_bite_evidence": 4,
+      "rocker_jump_flags": 0,
+      "rework_count": 4,
+      "mean_edge_delta_mm": 0.02,
+      "measurement_id": "m-bite"
+    },
+    {
+      "unit_key": "skate-thin-jump",
+      "arm_id": "trt_adaptive_roh",
+      "total_jobs": 14,
+      "edge_bite_evidence": 0,
+      "rocker_jump_flags": 3,
+      "rework_count": 0,
+      "mean_edge_delta_mm": 0.02,
+      "measurement_id": "m-jump"
+    },
+    {
+      "unit_key": "skate-healthy",
+      "arm_id": "trt_adaptive_roh",
+      "total_jobs": 20,
+      "edge_bite_evidence": 0,
+      "rocker_jump_flags": 0,
+      "rework_count": 1,
+      "mean_edge_delta_mm": 0.015,
+      "measurement_id": "m-ok"
+    },
+    {
+      "unit_key": "skate-low-volume",
+      "arm_id": "trt_adaptive_roh",
+      "total_jobs": 4,
+      "edge_bite_evidence": 1,
+      "rocker_jump_flags": 1,
+      "rework_count": 1,
+      "mean_edge_delta_mm": 0.03,
+      "measurement_id": "m-small"
+    }
+  ]
+}

@@ -14,6 +14,10 @@
 6. **乐观锁实验注册与配置指纹广播**：基于 SQLite WAL `BEGIN IMMEDIATE` 与 `expected_version` 校验阻止陈旧覆盖，并将 `config_hash` 失效事件广播至互斥矩阵、熔断闸门与哈希台账。
 7. **SHA-256 哈希链审计台账**：串联每次分流决策、配置轮换与熔断回切事件，支持全链防篡改核验与临时文件替换式原子 JSON 导出。
 8. **Helmholtz 自由能 OOD 拒判与空桶安全评测**：利用自由能门限拦截分布外冰刀请求，并在零正样本或空分流桶条件下安全输出诊断指标。
+9. **赛前校准单与单位/零点不变归一化**：熔断评估回读密封校准单，将英寸与带光学零点偏移的刃槽量测统一归一化为无偏移毫米；同批冰刀在任何量测约定下停磨结论一致。
+10. **陈旧校准拒签与量测撤回重裁**：校准单绑定 `config_hash`，并发换版后旧校准触发 `STALE_CALIBRATION_CONFLICT`（HTTP 409）不得签发回切；撤回失准量测后按血缘置空并重裁已签发的停磨决定，全程写入哈希链。
+11. **混批每鞋停磨范围裁定**：仅对确证啃冰鞋签发 `HALT_GRIND`，证据稀薄的高弧跳刀显式 `RELEASE_TO_COMPETE`，样本不足给 `INCONCLUSIVE_WATCH`，不误伤无辜。
+12. **十万双流式性能预算**：单趟流式评估将峰值内存与批量解耦，相对朴素全量基线耗时降两成以上、峰值内存不超过 1.5 倍（`bench` 子命令可复现）。
 
 ## 快速运行
 
@@ -27,6 +31,15 @@ PYTHONPATH=src python3 -m skate_blade_ab.cli degraded
 
 # 启动 HTTP JSON API（默认监听 8000，Docker Compose 映射 22121:8000）
 PYTHONPATH=src python3 -m skate_blade_ab.server --host 0.0.0.0 --port 8000
+
+# 密封赛前校准单 → 校准驱动熔断评估（陈旧校准返回 409）
+PYTHONPATH=src python3 -m skate_blade_ab.cli calibrate --input sample_data/calibration_sheet.json
+
+# 混批每鞋停磨裁定（确证啃冰停磨 / 稀薄跳刀放行），加 --streaming 走流式低内存路径
+PYTHONPATH=src python3 -m skate_blade_ab.cli adjudicate --input sample_data/mixed_batch_adjudication.json
+
+# 十万双性能基准：耗时比 ≤0.8、峰值内存比 ≤1.5
+PYTHONPATH=src python3 -m skate_blade_ab.cli bench --size 100000 --runs 3
 ```
 
 ## 目录结构
@@ -39,6 +52,8 @@ PYTHONPATH=src python3 -m skate_blade_ab.server --host 0.0.0.0 --port 8000
 - `src/skate_blade_ab/skate_exp_registry/`：SQLite WAL 乐观锁实验发布与 `config_hash` 广播
 - `src/skate_blade_ab/blade_ab_ledger/`：SHA-256 哈希链审计台账与原子快照导出
 - `src/skate_blade_ab/rink_guard_eval/`：Helmholtz 自由能 OOD 拒判与空桶安全评测
+- `src/skate_blade_ab/blade_calibration_sheet/`：赛前校准单密封、英寸/零点归一化与量测撤回血缘
+- `src/skate_blade_ab/benchmark.py` 与 `scripts/bench_stop_grind.py`：十万双停磨裁定耗时/内存基准
 - `configs/`：护栏策略与实验层种子配置
-- `sample_data/`：分流请求、脏数据熔断与模型评估样例
-- `tests/`：8 个独立模块单元测试与端到端集成测试
+- `sample_data/`：分流请求、脏数据熔断、校准单、混批裁定与模型评估样例
+- `tests/`：模块单元测试、校准/撤回端到端测试、性能门禁与端到端集成测试

@@ -44,3 +44,31 @@
 | `TAMPER_HASH_MISMATCH` | 台账重算哈希与存储 `entry_hash` 不一致 | `blade_ab_ledger` |
 | `OOD_REJECTED` | Helmholtz 自由能高于允许阈值 | `rink_guard_eval` |
 | `EMPTY_ARM` / `ZERO_POSITIVE_LABELS` | 评测分桶无样本或正样本数为 0 | `rink_guard_eval` |
+| `STALE_CALIBRATION_CONFLICT` | 校准单绑定的 `config_hash` 与当前活动配置不一致（并发换版后旧校准回切） | `blade_calibration_sheet` / `edgebite_breaker_gate` |
+| `MEASUREMENT_WITHDRAWN` | 失准量测被撤回，依赖它的停磨决定被置空并触发重新裁定 | `blade_calibration_sheet` / `edgebite_breaker_gate` |
+
+## 3. 赛前校准单与每鞋停磨裁定契约
+
+### 3.1 校准单归一化（单位/零点不变性）
+- 校准单 `CalibrationSheet` 密封时绑定 `exp_key` 与 `config_hash`，记录源单位（`mm`/`inch`）与仪表零点偏移 `gauge_zero_offset`。
+- 归一化统一在熔断判定之前执行：
+  - 毫米：`normalized_mm = raw - gauge_zero_offset`
+  - 英寸：先按 `1 inch = 25.4 mm` 精确换算，`normalized_mm = raw * 25.4 - gauge_zero_offset * 25.4`
+- 不变式：同一物理批次无论以毫米、英寸还是带大常数光学零点上报，归一化序列与停磨结论必须一致（测试以 `assertAlmostEqual(places=9)` 约束）。
+
+### 3.2 陈旧校准拒签
+- 并发换版使全局 `config_hash` 轮换后，密封于旧版本的校准单状态置为 `SUPERSEDED`。
+- 熔断评估在签发任何回切凭证前调用 `require_current_sheet`；不匹配即抛 `STALE_CALIBRATION_CONFLICT`，HTTP 返回 `409`，旧校准不得签发回切。
+- 回切凭证 `TripRollbackCertificate` 额外携带 `calibration_sheet_id` 与 `calibration_fingerprint` 以备审计。
+
+### 3.3 量测撤回与重新裁定
+- 撤回量测将其状态置为 `WITHDRAWN` 并从活动序列剔除；所有依赖该量测的已签发决定按血缘（`decision_lineage`）被置空（`DECISION_VACATED`）。
+- 受影响鞋以当前证据重新裁定：仍确证啃冰则 `DECISION_REAFFIRMED` 维持停磨，否则 `DECISION_REVISED` 放行；撤回与重裁事件均写入哈希链台账。
+
+### 3.4 混批每鞋停磨范围
+- 每鞋输出 `HALT_GRIND` / `RELEASE_TO_COMPETE` / `INCONCLUSIVE_WATCH` / `MEASUREMENT_WITHDRAWN`。
+- 仅确证啃冰（达材料化比率、强证据计数或刃差超阈）触发停磨；高弧跳刀在零确证啃冰时显式放行（`THIN_ROCKER_JUMP_EVIDENCE_RELEASED`），样本不足只给 `INCONCLUSIVE_WATCH`，绝不误停。
+
+### 3.5 十万双性能预算
+- 流式单趟路径 `adjudicate_batch_streaming` 不物化输入、逐单位内联判定、仅保留停磨键，峰值分配与批量大小解耦。
+- 验收预算：相对朴素全量基线，耗时比 `<= 0.80`（降两成以上），峰值内存比 `<= 1.5`；由 `scripts/bench_stop_grind.py` 与 `test_stop_grind_perf.py` 强制。

@@ -1,0 +1,24 @@
+{
+  "sheet_id": "pregame-sheet-20261209",
+  "exp_key": "exp_roh_ice_temp_v3",
+  "source_unit": "mm",
+  "gauge_zero_offset": 100000.0,
+  "measurements": [
+    {
+      "measurement_id": "cal-mm-001",
+      "unit_key": "skate-halt-01",
+      "arm_id": "trt_adaptive_roh",
+      "unit": "mm",
+      "gauge_zero_offset": 100000.0,
+      "readings": [100000.095, 100000.112, 100000.105]
+    },
+    {
+      "measurement_id": "cal-inch-002",
+      "unit_key": "skate-jump-02",
+      "arm_id": "trt_adaptive_roh",
+      "unit": "inch",
+      "gauge_zero_offset": 0.0,
+      "readings": [0.0007874, 0.0008661]
+    }
+  ]
+}
