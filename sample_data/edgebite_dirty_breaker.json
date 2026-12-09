@@ -1,0 +1,43 @@
+{
+  "scenario_id": "edgebite-dirty-breaker-20261207",
+  "exp_key": "exp_roh_ice_temp_v3",
+  "expected_version": 1,
+  "arm_observations": [
+    {
+      "arm_id": "ctrl_standard_roh",
+      "total_jobs": 120,
+      "rework_count": 3,
+      "edge_levelness_readings_mm": [100000.012, 100000.015, 100000.011, 100000.014, 100000.013]
+    },
+    {
+      "arm_id": "trt_adaptive_roh",
+      "total_jobs": 118,
+      "rework_count": 19,
+      "edge_levelness_readings_mm": [100000.095, 100000.112, 100000.089, 100000.121, 100000.105]
+    },
+    {
+      "arm_id": "trt_corrupted_sensor",
+      "total_jobs": 10,
+      "rework_count": 14,
+      "edge_levelness_readings_mm": [0.02, 0.02, 0.02]
+    }
+  ],
+  "overlapping_windows": [
+    {
+      "exp_key": "exp_roh_ice_temp_v3",
+      "layer_id": "roh_hollow_layer",
+      "exp_start_utc": "2026-06-01T00:00:00Z",
+      "exp_end_utc": "2026-07-01T00:00:00Z",
+      "slot_start": 0,
+      "slot_end": 5000
+    },
+    {
+      "exp_key": "exp_roh_ice_temp_v4_overlap",
+      "layer_id": "roh_hollow_layer",
+      "exp_start_utc": "2026-06-15T00:00:00Z",
+      "exp_end_utc": "2026-07-15T00:00:00Z",
+      "slot_start": 2500,
+      "slot_end": 7500
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "policy_id": "rink-edgebite-policy-2026Q4",
+  "routing_salt": "rink-sharpen-2026-salt",
+  "total_slots": 10000,
+  "srm_alpha": 0.001,
+  "welford_eps": 1e-9,
+  "breaker": {
+    "min_observations": 40,
+    "max_rework_rate": 0.065,
+    "max_relative_uplift_rework": 0.35,
+    "max_edge_levelness_mm": 0.08,
+    "wilson_z": 1.96,
+    "consecutive_breach_limit": 2
+  },
+  "eval": {
+    "softmax_temperature": 1.25,
+    "helmholtz_energy_threshold": -1.5,
+    "calibration_bins": 10,
+    "cuped_eps": 1e-9
+  }
+}

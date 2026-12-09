@@ -1,0 +1,39 @@
+{
+  "eval_id": "skate-ab-eval-20261207",
+  "extreme_logit_samples": [
+    {"sample_id": "lg-1", "logits": [500.0, 498.5, -500.0], "label": 0},
+    {"sample_id": "lg-2", "logits": [-495.0, -500.0, -497.0], "label": 0}
+  ],
+  "ood_probe_samples": [
+    {"sample_id": "in-dist-1", "logits": [4.5, 1.2, -0.8], "expected_ood": false},
+    {"sample_id": "ood-noise-1", "logits": [0.02, -0.01, 0.0], "expected_ood": true}
+  ],
+  "cuped_observations": {
+    "control": [
+      {"pre_x": 0.12, "post_y": 0.85},
+      {"pre_x": 0.08, "post_y": 0.89},
+      {"pre_x": 0.15, "post_y": 0.80},
+      {"pre_x": 0.10, "post_y": 0.87}
+    ],
+    "treatment": [
+      {"pre_x": 0.13, "post_y": 0.91},
+      {"pre_x": 0.09, "post_y": 0.94},
+      {"pre_x": 0.14, "post_y": 0.88},
+      {"pre_x": 0.11, "post_y": 0.93}
+    ]
+  },
+  "arm_ranking_buckets": {
+    "ctrl_standard_roh": {
+      "y_true": [1, 0, 1, 0],
+      "y_score": [0.92, 0.31, 0.84, 0.22]
+    },
+    "trt_zero_positives": {
+      "y_true": [0, 0, 0],
+      "y_score": [0.65, 0.40, 0.12]
+    },
+    "trt_empty_arm": {
+      "y_true": [],
+      "y_score": []
+    }
+  }
+}

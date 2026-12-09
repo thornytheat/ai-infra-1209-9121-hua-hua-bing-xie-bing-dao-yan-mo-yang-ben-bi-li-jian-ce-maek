@@ -1,0 +1,65 @@
+{
+  "batch_id": "rink-assign-20261207-am",
+  "requests": [
+    {
+      "request_id": "req-sk-1001",
+      "skater_id": "skater_chen_01",
+      "blade_serial": "JW-GS-9921",
+      "discipline": "freestyle",
+      "blade_profile": "parabolic",
+      "requested_roh_mm": 11.0,
+      "rocker_radius_ft": 8.0,
+      "ice_hardness_c": -5.2,
+      "request_ts_utc": "2026-06-15T09:30:00Z",
+      "logits": [2.8, 1.4, -0.3]
+    },
+    {
+      "request_id": "req-sk-1002",
+      "skater_id": "skater_lin_02",
+      "blade_serial": "MK-PH-4410",
+      "discipline": "ice_dance",
+      "blade_profile": "tapered",
+      "requested_roh_mm": 12.7,
+      "rocker_radius_ft": 7.0,
+      "ice_hardness_c": -4.1,
+      "request_ts_utc": "2026-06-15T17:30:00+08:00",
+      "logits": [3.5, 0.9, -1.2]
+    },
+    {
+      "request_id": "req-sk-1003",
+      "skater_id": "skater_zhao_03",
+      "blade_serial": "JW-P99-8832",
+      "discipline": "pairs",
+      "blade_profile": "parallel",
+      "requested_roh_mm": 9.5,
+      "rocker_radius_ft": 8.0,
+      "ice_hardness_c": -6.8,
+      "request_ts_utc": "2026-06-15T10:15:00Z",
+      "logits": [2.1, 2.0, -0.8]
+    },
+    {
+      "request_id": "req-sk-1004",
+      "skater_id": "skater_wu_04",
+      "blade_serial": "ULT-MTX-3109",
+      "discipline": "freestyle",
+      "blade_profile": "parabolic",
+      "requested_roh_mm": 11.0,
+      "rocker_radius_ft": 8.0,
+      "ice_hardness_c": -5.5,
+      "request_ts_utc": "2026-06-15T11:00:00Z",
+      "logits": [4.2, 1.1, -0.5]
+    },
+    {
+      "request_id": "req-sk-1005",
+      "skater_id": "skater_sun_05",
+      "blade_serial": "JW-CA-5520",
+      "discipline": "synchronized",
+      "blade_profile": "parallel",
+      "requested_roh_mm": 14.3,
+      "rocker_radius_ft": 7.0,
+      "ice_hardness_c": -3.9,
+      "request_ts_utc": "2026-06-15T12:00:00Z",
+      "logits": [1.9, 1.5, 0.2]
+    }
+  ]
+}

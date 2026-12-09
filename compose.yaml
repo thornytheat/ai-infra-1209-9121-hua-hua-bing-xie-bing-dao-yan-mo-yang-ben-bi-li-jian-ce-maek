@@ -1,0 +1,19 @@
+services:
+  skate-blade-ab:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: skate-blade-ab-9121
+    ports:
+      - "22121:8000"
+    environment:
+      - SKATE_AB_DB_PATH=/app/runtime_data/skate_blade_ab.sqlite
+      - SKATE_AB_POLICY_PATH=/app/configs/skate_ab_policy.json
+      - SKATE_AB_LAYERS_PATH=/app/configs/hollow_layers_seed.json
+      - SKATE_AB_SALT=rink-sharpen-2026-salt
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s

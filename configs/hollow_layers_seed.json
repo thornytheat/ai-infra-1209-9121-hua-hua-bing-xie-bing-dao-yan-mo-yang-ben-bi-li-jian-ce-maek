@@ -1,0 +1,73 @@
+{
+  "seed_version": 1,
+  "layers": [
+    {
+      "layer_id": "roh_hollow_layer",
+      "mutex_domain": "blade_geometry_mutex",
+      "priority_rank": 90,
+      "description": "ROH hollow-radius compensation by ice surface temperature"
+    },
+    {
+      "layer_id": "rocker_profile_layer",
+      "mutex_domain": "blade_geometry_mutex",
+      "priority_rank": 70,
+      "description": "Rocker curvature protection jig matching"
+    },
+    {
+      "layer_id": "jig_dispatch_layer",
+      "mutex_domain": "workshop_dispatch_ortho",
+      "priority_rank": 50,
+      "description": "Orthogonal technician bench queue balancing"
+    }
+  ],
+  "experiments": [
+    {
+      "exp_key": "exp_roh_ice_temp_v3",
+      "layer_id": "roh_hollow_layer",
+      "mutex_domain": "blade_geometry_mutex",
+      "priority_rank": 90,
+      "specificity_score": 20,
+      "status": "ACTIVE",
+      "version": 1,
+      "exp_start_utc": "2026-01-01T00:00:00Z",
+      "exp_end_utc": "2027-01-01T00:00:00Z",
+      "control_arm": "ctrl_standard_roh",
+      "arms": [
+        {"arm_id": "ctrl_standard_roh", "slot_start": 0, "slot_end": 5000, "target_ratio": 0.5, "strategy": "fixed_roh"},
+        {"arm_id": "trt_adaptive_roh", "slot_start": 5000, "slot_end": 10000, "target_ratio": 0.5, "strategy": "ice_temp_roh_match"}
+      ]
+    },
+    {
+      "exp_key": "exp_rocker_jig_v2",
+      "layer_id": "rocker_profile_layer",
+      "mutex_domain": "blade_geometry_mutex",
+      "priority_rank": 70,
+      "specificity_score": 15,
+      "status": "ACTIVE",
+      "version": 1,
+      "exp_start_utc": "2026-01-01T00:00:00Z",
+      "exp_end_utc": "2027-01-01T00:00:00Z",
+      "control_arm": "ctrl_manual_jig",
+      "arms": [
+        {"arm_id": "ctrl_manual_jig", "slot_start": 0, "slot_end": 5000, "target_ratio": 0.5, "strategy": "manual_clamp"},
+        {"arm_id": "trt_contour_jig", "slot_start": 5000, "slot_end": 10000, "target_ratio": 0.5, "strategy": "optical_contour_jig"}
+      ]
+    },
+    {
+      "exp_key": "exp_bench_queue_v1",
+      "layer_id": "jig_dispatch_layer",
+      "mutex_domain": "workshop_dispatch_ortho",
+      "priority_rank": 50,
+      "specificity_score": 10,
+      "status": "ACTIVE",
+      "version": 1,
+      "exp_start_utc": "2026-01-01T00:00:00Z",
+      "exp_end_utc": "2027-01-01T00:00:00Z",
+      "control_arm": "ctrl_fifo_bench",
+      "arms": [
+        {"arm_id": "ctrl_fifo_bench", "slot_start": 0, "slot_end": 5000, "target_ratio": 0.5, "strategy": "fifo_assign"},
+        {"arm_id": "trt_skill_affinity", "slot_start": 5000, "slot_end": 10000, "target_ratio": 0.5, "strategy": "skill_affinity_assign"}
+      ]
+    }
+  ]
+}
